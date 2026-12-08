@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=北斗定位查看
+Comment=打开串口解析 BD NMEA（BDGGA/BDRMC），显示经纬度与卫星信息
+Exec=/usr/bin/python3 /usr/local/bin/gps-kylin-tuner
+Icon=gps
+Terminal=false
+Categories=Utility;Science;Settings;
