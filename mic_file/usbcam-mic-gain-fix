@@ -1,0 +1,86 @@
+#!/bin/bash
+# SPCA2650 USB 摄像头麦克风：固件每次开流都会复位内部增益，系统不知情不会重发。
+# 本守护进程在检测到采集开始后，按配置的时间点重写一次硬件增益，并可锁定输入音量。
+# 参数见 /etc/usbcam-mic-gain-fix.conf（每轮循环重新读取，改完立即生效）。
+CONF=/etc/usbcam-mic-gain-fix.conf
+declare -A last next_lock
+
+load_conf() {
+  ENABLED=1; USB_MATCH='1bcf:28c*'; PA_MATCH='SPCA2650'; VOLUME=140
+  DELAYS='0.5 1.5 3'; LOCK=1; LOCK_INTERVAL=2; POLL=0.2
+  [ -r "$CONF" ] || return
+  # 配置文件允许普通用户写，只按白名单解析键值，不 source，防止注入
+  local k v
+  while IFS='=' read -r k v; do
+    v=${v%%#*}; v=${v//[\"\']/}; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+    case "$k" in
+      ENABLED|LOCK)   [[ "$v" =~ ^[01]$ ]] && printf -v "$k" '%s' "$v" ;;
+      VOLUME)         [[ "$v" =~ ^[0-9]{1,3}$ ]] && [ "$v" -le 200 ] && VOLUME=$v ;;
+      LOCK_INTERVAL)  [[ "$v" =~ ^[0-9]{1,3}$ ]] && [ "$v" -ge 1 ] && LOCK_INTERVAL=$v ;;
+      DELAYS)         [[ "$v" =~ ^[0-9.\ ]*$ ]] && DELAYS=$v ;;
+      USB_MATCH)      [[ "$v" =~ ^[0-9a-f:*]+$ ]] && USB_MATCH=$v ;;
+      PA_MATCH)       [[ "$v" =~ ^[A-Za-z0-9_.-]+$ ]] && PA_MATCH=$v ;;
+    esac
+  done < "$CONF"
+}
+
+# 直接以 root 连接各用户的 PulseAudio（带该用户 cookie），不用 runuser，避免每次刷 PAM 会话日志
+pa_as() {
+  local r=$1; shift
+  local home; home=$(getent passwd "$(stat -c %U "$r")" | cut -d: -f6)
+  PULSE_SERVER="unix:$r/pulse/native" PULSE_COOKIE="$home/.config/pulse/cookie" pactl "$@" 2>/dev/null
+}
+
+set_volume() {
+  [ "${VOLUME:-0}" -gt 0 ] 2>/dev/null || return
+  local r s
+  for r in /run/user/*; do
+    [ -S "$r/pulse/native" ] || continue
+    for s in $(pa_as "$r" list short sources | awk -v m="$PA_MATCH" '$2 ~ m && $2 !~ /\.monitor$/ {print $2}'); do
+      pa_as "$r" set-source-volume "$s" "${VOLUME}%"
+    done
+  done
+}
+
+# 先写一个相差 1 的值再写回，逼驱动把增益真正下发给设备
+reapply_hw() {
+  local c=$1 v t
+  v=$(amixer -c "$c" cget name='Mic Capture Volume' 2>/dev/null | sed -n 's/.*: values=//p')
+  [ -n "$v" ] || return
+  t=$(( v > 0 ? v - 1 : v + 1 ))
+  amixer -c "$c" cset name='Mic Capture Volume' "$t" >/dev/null
+  amixer -c "$c" cset name='Mic Capture Volume' "$v" >/dev/null
+  echo "card$c re-applied Mic Capture Volume=$v"
+}
+
+while :; do
+  load_conf
+  if [ "$ENABLED" = 1 ]; then
+    for d in /proc/asound/card*; do
+      [[ "$(cat "$d/usbid" 2>/dev/null)" == $USB_MATCH ]] || continue
+      c=${d##*card}
+      s=$(head -1 "$d/pcm0c/sub0/status" 2>/dev/null)
+      if [ "$s" = "state: RUNNING" ]; then
+        if [ "${last[$c]}" != R ]; then
+          last[$c]=R
+          echo "card$c capture started (delays: $DELAYS, volume: ${VOLUME}%, lock: $LOCK)"
+          set_volume
+          prev=0
+          for t in $DELAYS; do
+            sleep "$(awk -v a="$t" -v b="$prev" 'BEGIN{d=a-b; print (d>0?d:0)}')"
+            prev=$t
+            reapply_hw "$c"
+            set_volume   # 外部改混音器后 PulseAudio 会把软件放大部分丢掉，这里补回
+          done
+          next_lock[$c]=$(( $(date +%s) + LOCK_INTERVAL ))
+        elif [ "$LOCK" = 1 ] && [ "$(date +%s)" -ge "${next_lock[$c]:-0}" ]; then
+          set_volume
+          next_lock[$c]=$(( $(date +%s) + LOCK_INTERVAL ))
+        fi
+      else
+        last[$c]=
+      fi
+    done
+  fi
+  sleep "$POLL"
+done

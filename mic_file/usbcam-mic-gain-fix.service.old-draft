@@ -1,0 +1,12 @@
+[Unit]
+Description=Re-apply mic gain on SPCA2650 USB camera (1bcf:28c5) after each capture start (firmware resets gain)
+After=sound.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash -c 'declare -A last; while :; do for d in /proc/asound/card*; do [ "$$(cat $$d/usbid 2>/dev/null)" = 1bcf:28c5 ] || continue; c=$${d##*card}; s=$$(head -1 $$d/pcm0c/sub0/status 2>/dev/null); if [ "$$s" = "state: RUNNING" ]; then if [ "$${last[$$c]}" != R ]; then last[$$c]=R; sleep 0.5; v=$$(amixer -c $$c cget name="Mic Capture Volume" | sed -n "s/.*: values=//p"); [ -n "$$v" ] || continue; t=$$(( v>0 ? v-1 : v+1 )); amixer -c $$c cset name="Mic Capture Volume" $$t >/dev/null; amixer -c $$c cset name="Mic Capture Volume" $$v >/dev/null; echo "card$$c capture started, re-applied Mic Capture Volume=$$v"; fi; else last[$$c]=; fi; done; sleep 0.2; done'
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

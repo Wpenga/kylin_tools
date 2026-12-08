@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+# USB 摄像头麦克风增益调节界面：修改 /etc/usbcam-mic-gain-fix.conf，守护进程 usbcam-mic-gain-fix 实时读取。
+import audioop
+import fnmatch
+import glob
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+from PyQt5.QtCore import QProcess, Qt, QTimer
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+                             QLineEdit, QMessageBox, QProgressBar, QPushButton, QSlider, QSpinBox,
+                             QVBoxLayout, QWidget)
+
+CONF = '/etc/usbcam-mic-gain-fix.conf'
+SERVICE = 'usbcam-mic-gain-fix'
+DEFAULTS = {'ENABLED': '1', 'USB_MATCH': '1bcf:28c*', 'PA_MATCH': 'SPCA2650', 'VOLUME': '140',
+            'DELAYS': '0.5 1.5 3', 'LOCK': '1', 'LOCK_INTERVAL': '2'}
+COMMENTS = {
+    'ENABLED': '1=启用 0=停用',
+    'USB_MATCH': '匹配的摄像头 USB ID（/proc/asound/cardN/usbid），支持通配',
+    'PA_MATCH': '匹配的 PulseAudio 信源名关键字',
+    'VOLUME': '开始录音时设置的输入音量（%，与 pactl 一致；>100% 为软件放大；0=不设置）',
+    'DELAYS': '开始录音后重写硬件增益的时间点（秒，从开流算起，空格分隔）',
+    'LOCK': '录音过程中锁定输入音量（防止浏览器/应用自动调低）：1=锁定 0=不锁定',
+    'LOCK_INTERVAL': '锁定时每隔多少秒重设一次输入音量',
+}
+BROWSER_SYS = '/usr/share/applications/qaxbrowser-safe.desktop'
+BROWSER_USER = os.path.expanduser('~/.local/share/applications/qaxbrowser-safe.desktop')
+BROWSER_FLAG = '--disable-features=WebRtcAllowInputVolumeAdjustment'
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def read_conf():
+    conf = dict(DEFAULTS)
+    try:
+        for line in open(CONF, encoding='utf-8'):
+            m = re.match(r'^([A-Z_]+)=(.*)$', line.strip())
+            if m and m.group(1) in conf:
+                conf[m.group(1)] = m.group(2).split('#')[0].strip().strip('\'"')
+    except OSError:
+        pass
+    return conf
+
+
+def write_conf(conf):
+    lines = ['# USB 摄像头麦克风增益修复参数（由「USB麦克风增益调节」界面写入；守护进程每 0.2 秒重读，保存即生效）']
+    for k, v in conf.items():
+        lines += [f'# {COMMENTS[k]}', f"{k}='{v}'" if ' ' in v or '*' in v else f'{k}={v}']
+    with open(CONF, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
+def find_card(usb_match):
+    for d in sorted(glob.glob('/proc/asound/card[0-9]*')):
+        try:
+            usbid = open(f'{d}/usbid').read().strip()
+        except OSError:
+            continue
+        if fnmatch.fnmatch(usbid, usb_match):
+            name = open(f'{d}/id').read().strip()
+            try:
+                state = open(f'{d}/pcm0c/sub0/status').readline().strip()
+            except OSError:
+                state = '?'
+            return d[len('/proc/asound/card'):], usbid, name, state
+    return None
+
+
+def find_source(pa_match):
+    for line in run('pactl', 'list', 'short', 'sources').splitlines():
+        parts = line.split('\t')
+        if len(parts) > 1 and pa_match in parts[1] and not parts[1].endswith('.monitor'):
+            return parts[1]
+    return None
+
+
+def source_volume(src):
+    block = run('pactl', 'list', 'sources').split(f'{src}\n', 1)
+    m = re.search(r'(\d+)%', block[1]) if len(block) > 1 else None
+    return int(m.group(1)) if m else None
+
+
+def hw_gain(card):
+    out = run('amixer', '-c', card, 'cget', "name=Mic Capture Volume")
+    m = re.search(r': values=(\d+)', out)
+    return int(m.group(1)) if m else None
+
+
+def reapply_hw(card):
+    v = hw_gain(card)
+    if v is None:
+        return None
+    run('amixer', '-c', card, 'cset', "name=Mic Capture Volume", str(v - 1 if v > 0 else v + 1))
+    run('amixer', '-c', card, 'cset', "name=Mic Capture Volume", str(v))
+    return v
+
+
+class Tuner(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('USB 麦克风增益调节（SPCA2650）')
+        self.conf = read_conf()
+        self.meter = None
+        self.meter_buf = b''
+        self.peak = -90.0
+
+        status = QGroupBox('当前状态（每 0.5 秒刷新）')
+        sf = QFormLayout(status)
+        self.l_card, self.l_state, self.l_hw, self.l_vol, self.l_svc = (QLabel('-') for _ in range(5))
+        sf.addRow('摄像头：', self.l_card)
+        sf.addRow('采集状态：', self.l_state)
+        sf.addRow('硬件增益：', self.l_hw)
+        sf.addRow('系统输入音量：', self.l_vol)
+        sf.addRow('守护服务：', self.l_svc)
+
+        params = QGroupBox('参数（保存后立即生效，下次开始录音时按此执行）')
+        pf = QFormLayout(params)
+        self.c_enabled = QCheckBox('启用自动修复')
+        self.s_vol = QSlider(Qt.Horizontal)
+        self.s_vol.setRange(0, 200)
+        self.n_vol = QSpinBox()
+        self.n_vol.setRange(0, 200)
+        self.n_vol.setSuffix(' %')
+        self.s_vol.valueChanged.connect(self.n_vol.setValue)
+        self.n_vol.valueChanged.connect(self.s_vol.setValue)
+        vrow = QHBoxLayout()
+        vrow.addWidget(self.s_vol)
+        vrow.addWidget(self.n_vol)
+        self.e_delays = QLineEdit()
+        self.e_delays.setPlaceholderText('例如 0.5 1.5 3')
+        self.c_lock = QCheckBox('录音时锁定输入音量（防止应用自动调低）')
+        self.n_lock = QSpinBox()
+        self.n_lock.setRange(1, 60)
+        self.n_lock.setSuffix(' 秒')
+        self.c_browser = QCheckBox('禁止奇安信浏览器自动调整麦克风音量（需重启浏览器生效）')
+        pf.addRow(self.c_enabled)
+        pf.addRow('输入音量：', vrow)
+        pf.addRow(QLabel('　100% = 硬件增益最大；超过 100% 为软件放大，过大会破音；0 = 不设置'))
+        pf.addRow('重写增益时间点（秒）：', self.e_delays)
+        pf.addRow(self.c_lock)
+        pf.addRow('锁定检查间隔：', self.n_lock)
+        pf.addRow(self.c_browser)
+
+        btns = QHBoxLayout()
+        b_save = QPushButton('保存并应用')
+        b_save.clicked.connect(self.save)
+        b_now = QPushButton('立即重写一次增益')
+        b_now.clicked.connect(self.reapply_now)
+        b_def = QPushButton('恢复默认')
+        b_def.clicked.connect(self.reset_defaults)
+        for b in (b_save, b_now, b_def):
+            btns.addWidget(b)
+
+        level = QGroupBox('实时输入电平（测试用，监听本身也算一次开始录音）')
+        lv = QVBoxLayout(level)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 600)
+        self.bar.setTextVisible(False)
+        self.l_level = QLabel('未监听')
+        self.b_meter = QPushButton('开始监听')
+        self.b_meter.clicked.connect(self.toggle_meter)
+        lv.addWidget(self.bar)
+        lv.addWidget(self.l_level)
+        lv.addWidget(self.b_meter)
+
+        root = QVBoxLayout(self)
+        for w in (status, params):
+            root.addWidget(w)
+        root.addLayout(btns)
+        root.addWidget(level)
+        self.load_to_ui(self.conf)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(500)
+        self.refresh()
+
+    def load_to_ui(self, conf):
+        self.c_enabled.setChecked(conf['ENABLED'] == '1')
+        self.n_vol.setValue(int(conf['VOLUME']) if conf['VOLUME'].isdigit() else 140)
+        self.e_delays.setText(conf['DELAYS'])
+        self.c_lock.setChecked(conf['LOCK'] == '1')
+        self.n_lock.setValue(int(conf['LOCK_INTERVAL']) if conf['LOCK_INTERVAL'].isdigit() else 2)
+        self.c_browser.setChecked(self.browser_flag_on())
+
+    def refresh(self):
+        card = find_card(self.conf['USB_MATCH'])
+        self.card = card[0] if card else None
+        if card:
+            self.l_card.setText(f'card{card[0]}  {card[2]}  ({card[1]})')
+            self.l_state.setText('正在录音' if 'RUNNING' in card[3] else '空闲')
+            v = hw_gain(card[0])
+            self.l_hw.setText('-' if v is None else f'{v} / 3072（{4 + 12 * v / 3072:.1f} dB）')
+        else:
+            self.l_card.setText('未找到匹配的摄像头')
+            self.l_state.setText('-')
+            self.l_hw.setText('-')
+        self.src = find_source(self.conf['PA_MATCH'])
+        vol = source_volume(self.src) if self.src else None
+        self.l_vol.setText('-' if vol is None else f'{vol}%')
+        self.l_svc.setText(run('systemctl', 'is-active', SERVICE).strip() or 'unknown')
+
+    def save(self):
+        delays = self.e_delays.text().strip()
+        if not re.fullmatch(r'(\d+(\.\d+)?)(\s+\d+(\.\d+)?)*', delays):
+            QMessageBox.warning(self, '参数错误', '重写时间点只能填数字，用空格分隔，例如 0.5 1.5 3')
+            return
+        self.conf.update(ENABLED='1' if self.c_enabled.isChecked() else '0', VOLUME=str(self.n_vol.value()),
+                         DELAYS=' '.join(delays.split()), LOCK='1' if self.c_lock.isChecked() else '0',
+                         LOCK_INTERVAL=str(self.n_lock.value()))
+        try:
+            write_conf(self.conf)
+        except OSError as e:
+            QMessageBox.critical(self, '保存失败', f'无法写入 {CONF}：{e}')
+            return
+        if self.src and self.n_vol.value() > 0:
+            run('pactl', 'set-source-volume', self.src, f'{self.n_vol.value()}%')
+        browser_msg = self.apply_browser_flag(self.c_browser.isChecked())
+        QMessageBox.information(self, '已保存', '参数已保存并生效。' + browser_msg)
+
+    def reapply_now(self):
+        if not self.card:
+            QMessageBox.warning(self, '未找到设备', '没有找到匹配的摄像头')
+            return
+        v = reapply_hw(self.card)
+        if self.src and self.n_vol.value() > 0:
+            run('pactl', 'set-source-volume', self.src, f'{self.n_vol.value()}%')
+        self.l_level.setText(f'已重写硬件增益 = {v}')
+
+    def reset_defaults(self):
+        self.conf = dict(DEFAULTS)
+        self.load_to_ui(self.conf)
+        self.c_browser.setChecked(True)
+
+    def browser_flag_on(self):
+        try:
+            return BROWSER_FLAG in open(BROWSER_USER, encoding='utf-8').read()
+        except OSError:
+            return False
+
+    def apply_browser_flag(self, on):
+        if on == self.browser_flag_on():
+            return ''
+        if on:
+            if not os.path.exists(BROWSER_SYS):
+                return '\n未找到奇安信浏览器的启动文件，浏览器选项未修改。'
+            os.makedirs(os.path.dirname(BROWSER_USER), exist_ok=True)
+            text = open(BROWSER_SYS, encoding='utf-8').read()
+            text = re.sub(r'^(Exec=\S+)', rf'\1 {BROWSER_FLAG}', text, flags=re.M)
+            open(BROWSER_USER, 'w', encoding='utf-8').write(text)
+        else:
+            os.remove(BROWSER_USER)
+        if shutil.which('update-desktop-database'):
+            run('update-desktop-database', os.path.dirname(BROWSER_USER))
+        return '\n浏览器选项已修改：请完全关闭奇安信浏览器后从桌面或菜单重新打开。'
+
+    def toggle_meter(self):
+        if self.meter:
+            self.meter.kill()
+            self.meter.waitForFinished(1000)
+            self.meter = None
+            self.b_meter.setText('开始监听')
+            self.l_level.setText('未监听')
+            self.bar.setValue(0)
+            return
+        if not self.src:
+            QMessageBox.warning(self, '未找到设备', '没有找到匹配的麦克风信源')
+            return
+        self.meter_buf, self.peak = b'', -90.0
+        self.meter = QProcess(self)
+        self.meter.readyReadStandardOutput.connect(self.on_audio)
+        self.meter.start('parec', [f'--device={self.src}', '--format=s16le', '--channels=1', '--rate=16000',
+                                   '--latency-msec=50', '--raw'])
+        self.b_meter.setText('停止监听')
+
+    def on_audio(self):
+        self.meter_buf += bytes(self.meter.readAllStandardOutput())
+        chunk = 3200
+        while len(self.meter_buf) >= chunk:
+            data, self.meter_buf = self.meter_buf[:chunk], self.meter_buf[chunk:]
+            db = 20 * math.log10(max(audioop.rms(data, 2), 1) / 32768)
+            self.peak = max(self.peak - 0.5, db)
+            self.bar.setValue(int((max(db, -60) + 60) * 10))
+            self.l_level.setText(f'当前 {db:6.1f} dBFS    峰值 {self.peak:6.1f} dBFS')
+
+    def closeEvent(self, e):
+        if self.meter:
+            self.meter.kill()
+        super().closeEvent(e)
+
+
+if __name__ == '__main__':
+    app = QApplication(sys.argv)
+    w = Tuner()
+    w.resize(620, 640)
+    w.show()
+    sys.exit(app.exec_())

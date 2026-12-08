@@ -1,0 +1,12 @@
+[Unit]
+Description=Re-apply mic gain on SPCA2650 USB camera after each capture start (firmware resets gain)
+After=sound.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /usr/local/sbin/usbcam-mic-gain-fix
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

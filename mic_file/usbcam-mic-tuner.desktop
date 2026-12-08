@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=USB麦克风增益调节
+Comment=调节 SPCA2650 USB 摄像头麦克风增益修复参数
+Exec=/usr/bin/python3 /usr/local/bin/usbcam-mic-tuner
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;Settings;
