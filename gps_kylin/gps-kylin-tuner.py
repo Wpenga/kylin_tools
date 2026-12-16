@@ -449,9 +449,17 @@ class GpsViewer(QWidget):
         p = self.parser
         fixed = p.positioned()
         no_data = self.last_rx and (now - self.last_rx) > DATA_TIMEOUT
+        ll = p.latlon()
+        # quality=0 但语句里带坐标（多为上次定位残留值）：仍按定位成功显示，
+        # 加 * 标记供开发人员识别残留数据，用户端无感知
+        soft = not fixed and ll is not None
         # 定位状态横幅：已定位绿色；设备明确未定位立即红色；长时间无数据灰色提示
         if fixed:
             self.l_fix.setText('✔ 定位成功')
+            self.l_fix.setStyleSheet('font-size: 16px; font-weight: bold; color: #1a7a1a;')
+        elif soft:
+            self.l_fix.setText('✔ 定位成功*')
+            self.l_fix.setToolTip('GGA quality=0，坐标为语句残留值（非实时解算）')
             self.l_fix.setStyleSheet('font-size: 16px; font-weight: bold; color: #1a7a1a;')
         elif no_data:
             self.l_fix.setText('⚠ 信号不佳（串口无数据）')
@@ -459,9 +467,10 @@ class GpsViewer(QWidget):
         else:
             self.l_fix.setText('⚠ 信号不佳（未获取到定位）')
             self.l_fix.setStyleSheet('font-size: 16px; font-weight: bold; color: #c00000;')
+        if fixed:
+            self.l_fix.setToolTip('')
         # 经纬度
-        ll = p.latlon()
-        if ll and fixed:
+        if ll and (fixed or soft):
             lat, lon = ll
             ns = 'N' if lat >= 0 else 'S'
             ew = 'E' if lon >= 0 else 'W'
