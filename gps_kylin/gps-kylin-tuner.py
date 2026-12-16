@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # 北斗定位查看界面（麒麟/arm64）：打开串口接收 $BD 开头的 NMEA 文本语句，
-# 解析 BDGGA/BDRMC 等语句提取经纬度、卫星、海拔、速度等信息。
+# 经纬度/定位状态只取自 BDGGA 语句；BDRMC 仅用于速度、航向、日期等辅助信息。
 # 用法: gps-kylin-tuner [串口路径]   可选 --demo 用内置样例数据演示，--selftest 无界面自检
 import glob
 import math
@@ -188,16 +188,14 @@ class NmeaParser:
             self.txt = p[4]
 
     def positioned(self):
-        """是否已定位：GGA 质量因子 > 0，或 RMC 状态为 A。"""
+        """是否已定位：GGA 质量因子 > 0（经纬度只取自 GGA，不参考 RMC）。"""
         q = self.gga[3] if self.gga else 0
-        st = self.rmc[1] if self.rmc else ''
-        return q > 0 or st == 'A'
+        return q > 0
 
     def latlon(self):
-        """优先 GGA，其次 RMC，再次 GLL。返回 (lat, lon) 或 None。"""
-        for src in (self.gga, self.rmc, self.gll):
-            if src and src[1] is not None and src[2] is not None:
-                return src[1], src[2]
+        """经纬度只取自 GGA。返回 (lat, lon) 或 None。"""
+        if self.gga and self.gga[1] is not None and self.gga[2] is not None:
+            return self.gga[1], self.gga[2]
         return None
 
 
